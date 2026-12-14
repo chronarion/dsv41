@@ -1,16 +1,18 @@
 #!/bin/bash
-# dsv41: serve DeepSeek-V4.1-Flash-1017 on a DGX Station GB300 as an OpenAI-compatible endpoint (vLLM 0.32 + the dsv41
-# engine: whole-step CUDA graphs, ds41's kernels, DSpark speculation with confidence-chosen widths and copy drafting).
+# dsv41: serve DeepSeek-V4.1-Flash (the 1214 release; 1017 works too) on a DGX Station GB300 as an OpenAI-compatible
+# endpoint (vLLM 0.32 + the dsv41 engine: whole-step CUDA graphs, ds41's kernels, DSpark speculation with
+# confidence-chosen widths and copy drafting).
 #   dsv41.sh up [PROFILE]    start the RTX sidecar, then the server (PROFILE = profiles/PROFILE.env, default: default)
 #   dsv41.sh down | status | logs
-# Needs: build.sh run once (RUNTIME), the checkpoint at MODEL, Docker with the NVIDIA CDI devices of both GPUs
+# CHECKPOINT=1214|1017|auto (default auto, checkpoint.sh): which release MODEL holds; it sets the chat tokenizing and the
+# sampling defaults. Needs: build.sh run once (RUNTIME), the checkpoint at MODEL, Docker with the NVIDIA CDI devices of both GPUs
 # (GB300 = GB, RTX PRO 6000 = RTX: CDI UUIDs), the vLLM 0.32 and 0.31 aarch64 images.
 # The cold experts (the rowmap's 129 of 384 per layer) run on the RTX sidecar (ds41's peer3, unchanged, on the 0.31
 # image); the rest of the model on the GB300.
 set -u
 E=$(cd "$(dirname "$0")" && pwd)
 RUNTIME=${RUNTIME:-$E/runtime}
-MODEL=${MODEL:-/models/DeepSeek-V4.1-Flash-1017}
+MODEL=${MODEL:-/models/DeepSeek-V4.1-Flash-1214}
 STATE=${STATE:-$E/state}          # JIT caches, sidecar logs, peer3's GB300 build
 IMG=${IMG:-vllm/vllm-openai:v0.32.0-aarch64}
 SIMG=${SIMG:-vllm/vllm-openai:v0.31.0}
@@ -22,6 +24,7 @@ MAXLEN=${MAXLEN:-1048576}
 NAME=${NAME:-dsv41}
 ROWMAP=${ROWMAP:-rowmap-mix-v1-h256.json}   # 256 hot experts per layer (MegaMoE fast dispatch); h255 OOMs the RTX
 log() { echo "[dsv41 $(date +%T)] $*"; }
+. "$E/checkpoint.sh"
 
 down() {
   for n in $NAME $NAME-sidecar; do docker stop -t 30 $n >/dev/null 2>&1; docker rm -f $n >/dev/null 2>&1; done
@@ -51,7 +54,7 @@ sidecar() {
   hook_check || return 1
   log "starting the RTX sidecar"
   docker run -d --name $NAME-sidecar --restart no --device nvidia.com/gpu=$RTX --ipc host --network none \
-    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 \
+    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit core=0 \
     -v $MODEL:/model:ro -v $STATE/sidecar-logs:/var/lib/ds41/sidecar -v $STATE/b12x:/var/lib/ds41/b12x-cache \
     -v $RUNTIME/hook:/opt/ds41/hook:ro -v $RUNTIME/peer3:/opt/ds41/peer3:ro -v $RUNTIME/b12x:/opt/ds41/b12x:ro \
     -e PYTHONPATH=/opt/ds41/b12x -e PYTHONUNBUFFERED=1 -e B12X_COMPILE_CACHE_DIR=/var/lib/ds41/b12x-cache/compile \
@@ -72,7 +75,7 @@ main() {
   hook_check || return 1   # the GB300 container mounts runtime/hook as /w too
   log "starting the GB300 server: profile $PROFILE, port $PORT, max model length $MAXLEN"
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
-    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --security-opt label=disable \
+    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 --security-opt label=disable \
     -v $MODEL:/model:ro -v $STATE/vllm:/root/.cache/vllm -v $STATE/flashinfer:/root/.cache/flashinfer \
     -v $STATE/jit/tilelang:/root/.tilelang -v $STATE/jit/triton:/root/.triton -v $STATE/jit/nv:/root/.nv -v $STATE/jit/dj:/root/.dj \
     -v $STATE/peer3-build:/peer3-build -v $E:/engine:ro -e PYTHONPATH=/engine \
@@ -83,6 +86,7 @@ main() {
     -v $E/patches/vllm/deepseek_v41.py:/usr/local/lib/python3.12/dist-packages/vllm/tokenizers/deepseek_v41.py:ro \
     -v $E/patches/vllm/detokenizer.py:/usr/local/lib/python3.12/dist-packages/vllm/v1/engine/detokenizer.py:ro \
     -v $E/patches/vllm/parser_deepseek_v41.py:/usr/local/lib/python3.12/dist-packages/vllm/parser/deepseek_v41.py:ro \
+    ${VLLM_DSV41_STRUCTURAL_DSML:+-e VLLM_DSV41_STRUCTURAL_DSML=$VLLM_DSV41_STRUCTURAL_DSML} \
     $(env | grep -o "^DSV41_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
     -v $RUNTIME/hook:/w:ro -v $RUNTIME/fastpath/sitecustomize.py:/usr/lib/python3.12/sitecustomize.py:ro \
     -v $RUNTIME/fastpath:/fastpath:ro \
@@ -90,7 +94,7 @@ main() {
     -e MEGA_ROWMAP=/w/$ROWMAP -e DS41_FASTPATH=$FASTPATH -e DS41_GPU_RESERVE_MIB=0 \
     -e PEER3_BUILD_DIR=/peer3-build -e VLLM_EXP_PEER3_SHM=/dev/shm/vllm_peer_tier3 \
     --entrypoint /usr/bin/numactl $IMG --membind=0 \
-    vllm serve --model /model --served-model-name deepseek-v4.1-flash deepseek DeepSeek-V4.1-Flash dsv41 --trust-remote-code \
+    vllm serve --model /model --served-model-name deepseek-v4.1-flash deepseek DeepSeek-V4.1-Flash dsv41 deepseek-v4.1-flash-$CHECKPOINT --trust-remote-code \
     --tensor-parallel-size 1 --moe-backend deep_gemm_mega_moe --enable-expert-parallel \
     --worker-cls dsv41_engine.worker.DSV41Worker \
     --engram-config '{"cpu_offload": true, "use_thp": true}' --max-model-len $MAXLEN --max-num-seqs 32 \
@@ -102,7 +106,7 @@ main() {
     --speculative-config "$SPEC" \
     --cudagraph-capture-sizes ${CAPTURE_SIZES:-1 2 4 6 8 12 16 18 20 24 28 32 36 40 48 56 64 72 80 96 128 144 160 192 224 256} ${EXTRA_CAPTURE_SIZES:-} \
     ${KV_OFFLOAD_GB:+--kv-offloading-backend native --kv-offloading-size $KV_OFFLOAD_GB} \
-    --override-generation-config '{"temperature": 1.0, "top_p": 0.95}' \
+    --override-generation-config "$(dsv41_generation_defaults $CHECKPOINT)" \
     --default-chat-template-kwargs '{"reasoning_effort":"high"}' \
     ${DSV41_TORCH_PROFILE:+--profiler-config '{"profiler": "torch", "torch_profiler_dir": "/root/.cache/vllm/prof", "torch_profiler_with_stack": false, "torch_profiler_use_gzip": false}'} \
     --host 0.0.0.0 --port $PORT >/dev/null || return 1
@@ -128,6 +132,9 @@ case "${1:-}" in
     [ -f "$P" ] || { echo "no profile $P"; exit 2; }
     [ -d "$RUNTIME/fastpath" ] || { echo "no runtime at $RUNTIME: run build.sh first"; exit 2; }
     [ -f "$MODEL/model.safetensors.index.json" ] || { echo "no checkpoint at MODEL=$MODEL"; exit 2; }
+    dsv41_checkpoint "$MODEL" || exit 2
+    export DSV41_CHECKPOINT=$CHECKPOINT   # read by the chat tokenizer (patches/vllm/deepseek_v41.py)
+    log "checkpoint: DeepSeek-V4.1-Flash-$CHECKPOINT ($CKPT_RULE)"
     set -a; . "$P"; set +a
     if [ "$1" = up ]; then down; sidecar && main; else main; fi ;;
   sidecar) sidecar ;;

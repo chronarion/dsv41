@@ -9,7 +9,9 @@ Message normalization and serving controls live in deepseek_v41.py.
 
 import copy
 import json
-from typing import Any, Dict, List, Optional, Union
+import re
+from string import Formatter
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 bos_token: str = "<｜begin▁of▁sentence｜>"
 eos_token: str = "<｜end▁of▁sentence｜>"
@@ -31,6 +33,87 @@ DS_TASK_SP_TOKENS = {
     "read_url": "<｜read_url｜>",
 }
 VALID_TASKS = set(DS_TASK_SP_TOKENS.keys())
+
+
+# dsv41 A5: control-token boundaries, from the DeepSeek-V4.1-Flash-1214 checkpoint's encoding/encoding.py (Copyright
+# (c) 2023 DeepSeek, MIT License: LICENSE.deepseek next to this file); the class and helpers down to _assistant_content
+# are DeepSeek's, unchanged. Every template marker goes into the prompt as a span of a _Prompt (a str subclass);
+# message text, tool results, tool names and schemas stay plain text. The rendered string is exactly what it was
+# without spans. The chat tokenizer (deepseek_v41.py) uses the spans with the 1214 checkpoint, whose encoder
+# (tokenize_prompt) keeps the template markers' ids and encodes special-token spellings inside message text and tool
+# results as ordinary text.
+class _Prompt(str):
+    """Keep template control-token boundaries without changing the prompt text."""
+
+    special_spans: Tuple[Tuple[int, int], ...]
+
+    def __new__(
+        cls,
+        text: str,
+        special_spans: Tuple[Tuple[int, int], ...] = (),
+    ) -> "_Prompt":
+        result = super().__new__(cls, text)
+        result.special_spans = special_spans
+        return result
+
+    def __add__(self, other: str) -> "_Prompt":
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([self, other])
+
+    def __radd__(self, other: str) -> "_Prompt":
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([other, self])
+
+
+def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
+    texts: List[str] = []
+    spans: List[Tuple[int, int]] = []
+    offset = 0
+    for part in parts:
+        if texts:
+            offset += len(separator)
+        if isinstance(part, _Prompt):
+            spans.extend((start + offset, end + offset) for start, end in part.special_spans)
+        texts.append(part)
+        offset += len(part)
+    return _Prompt(separator.join(texts), tuple(spans))
+
+
+def _special(text: str) -> _Prompt:
+    return _Prompt(text, ((0, len(text)),) if text else ())
+
+
+def _format_prompt(template: str, **values: object) -> _Prompt:
+    parts: List[str] = []
+    for literal, field, format_spec, conversion in Formatter().parse(template):
+        parts.append(literal)
+        if field is not None:
+            assert not format_spec and conversion is None
+            value = values[field]
+            parts.append(value if isinstance(value, _Prompt) else format(value, ""))
+    return _join_prompts(parts)
+
+
+_GROUNDING_TOKENS = (
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+)
+_GROUNDING_PATTERN = re.compile("|".join(re.escape(token) for token in _GROUNDING_TOKENS))
+
+
+def _assistant_content(text: str) -> _Prompt:
+    # These eight grounding markers can be generated and passed back by the assistant.
+    spans = list(text.special_spans) if isinstance(text, _Prompt) else []
+    spans.extend(match.span() for match in _GROUNDING_PATTERN.finditer(text))
+    return _Prompt(text, tuple(sorted(spans)))
 
 system_msg_template: str = "{content}"
 user_msg_template: str = "{content}"
@@ -247,14 +330,15 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     """Render tool schemas into the V4.1 system prompt format."""
     tools_json = [to_json(t) for t in tools]
 
-    return TOOLS_TEMPLATE.format(
+    return _format_prompt(  # dsv41 A5
+        TOOLS_TEMPLATE,
         tool_schemas="\n".join(tools_json),
-        dsml_token=dsml_token,
+        dsml_token=_special(dsml_token),
         tc_block_name=tool_calls_block_name,
         tool_call_tag_name=tool_call_tag_name,
         tool_parameter_tag_name=tool_parameter_tag_name,
-        thinking_start_token=thinking_start_token,
-        thinking_end_token=thinking_end_token,
+        thinking_start_token=_special(thinking_start_token),
+        thinking_end_token=_special(thinking_end_token),
     )
 
 
@@ -282,16 +366,17 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
 
     for k, v in arguments.items():
         P_dsml_strs.append(
-            p_dsml_template.format(
-                dsml_token=dsml_token,
+            _format_prompt(  # dsv41 A5
+                p_dsml_template,
+                dsml_token=_special(dsml_token),
                 tool_parameter_tag_name=tool_parameter_tag_name,
-                key=k,
+                key=_assistant_content(str(k)),
                 is_str="true" if isinstance(v, str) else "false",
-                value=v if isinstance(v, str) else to_json(v),
+                value=_assistant_content(v if isinstance(v, str) else to_json(v)),
             )
         )
 
-    return "\n".join(P_dsml_strs)
+    return _join_prompts(P_dsml_strs, "\n")
 
 
 def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
@@ -355,7 +440,9 @@ def render_message(
     )
     # System token leads the conversation when there is a reasoning effort prompt
     # or the first message is a system message.
-    prompt = (
+    # dsv41 A5 (in this function and below): template markers as _special spans, text through _format_prompt and
+    # _join_prompts, assistant text and tool arguments through _assistant_content, as the 1214 encoder renders them.
+    prompt = _special(
         SYSTEM_SP_TOKEN
         if index == 0 and (reasoning_effort_prompt or role == "system")
         else ""
@@ -365,8 +452,8 @@ def render_message(
     if role == "system":
         if index > 0:
             # Mid-conversation system message
-            prompt += SYSTEM_SP_TOKEN
-        prompt += system_msg_template.format(content=content or "")
+            prompt += _special(SYSTEM_SP_TOKEN)
+        prompt += _format_prompt(system_msg_template, content=content or "")
         if tools:
             prompt += "\n\n" + render_tools(tools)
         if response_format:
@@ -377,7 +464,7 @@ def render_message(
     elif role == "developer":
         assert content, f"Invalid message for role `{role}`: {msg}"
 
-        content_developer = USER_SP_TOKEN
+        content_developer = _special(USER_SP_TOKEN)
         content_developer += content
 
         if tools:
@@ -387,10 +474,10 @@ def render_message(
                 schema=to_json(response_format)
             )
 
-        prompt += user_msg_template.format(content=content_developer)
+        prompt += _format_prompt(user_msg_template, content=content_developer)
 
     elif role == "user":
-        prompt += USER_SP_TOKEN
+        prompt += _special(USER_SP_TOKEN)
 
         # Handle content blocks (tool results mixed with text)
         content_blocks = msg.get("content_blocks")
@@ -409,17 +496,17 @@ def render_message(
                                 text_parts.append(b.get("text", ""))
                             else:
                                 text_parts.append(f"[Unsupported {b.get('type')}]")
-                        tool_content = "\n\n".join(text_parts)
-                    parts.append(tool_output_template.format(content=tool_content))
+                        tool_content = _join_prompts(text_parts, "\n\n")
+                    parts.append(_format_prompt(tool_output_template, content=tool_content))
                 else:
                     parts.append(f"[Unsupported {block_type}]")
-            prompt += "\n\n".join(parts)
+            prompt += _join_prompts(parts, "\n\n")
         else:
             prompt += content or ""
 
     elif role == "latest_reminder":
-        prompt += LATEST_REMINDER_SP_TOKEN + latest_reminder_msg_template.format(
-            content=content
+        prompt += _special(LATEST_REMINDER_SP_TOKEN) + _format_prompt(
+            latest_reminder_msg_template, content=content
         )
 
     elif role == "tool":
@@ -433,42 +520,47 @@ def render_message(
 
         if tool_calls:
             tc_list = [
-                tool_call_template.format(
-                    dsml_token=dsml_token,
+                _format_prompt(
+                    tool_call_template,
+                    dsml_token=_special(dsml_token),
                     tool_call_tag_name=tool_call_tag_name,
                     name=tc.get("name"),
                     arguments=encode_arguments_to_dsml(tc),
                 )
                 for tc in tool_calls
             ]
-            tc_content += "\n\n" + tool_calls_template.format(
-                dsml_token=dsml_token,
-                tool_calls="\n".join(tc_list),
+            tc_content += "\n\n" + _format_prompt(
+                tool_calls_template,
+                dsml_token=_special(dsml_token),
+                tool_calls=_join_prompts(tc_list, "\n"),
                 tc_block_name=tool_calls_block_name,
             )
 
-        summary_content = content or ""
-        rc = reasoning_content or ""
+        summary_content = _assistant_content(content or "")
+        rc = _assistant_content(reasoning_content or "")
 
         # Check if previous message has a task - if so, this is a task output (no thinking)
         prev_has_task = index - 1 >= 0 and messages[index - 1].get("task") is not None
 
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
-                thinking_part = (
-                    thinking_template.format(reasoning_content=rc) + thinking_end_token
-                )
+                thinking_part = _format_prompt(
+                    thinking_template, reasoning_content=rc
+                ) + _special(thinking_end_token)
             else:
                 thinking_part = ""
 
         if wo_eos:
-            prompt += assistant_msg_wo_eos_template.format(
+            prompt += _format_prompt(
+                assistant_msg_wo_eos_template,
                 reasoning=thinking_part,
                 content=summary_content,
                 tool_calls=tc_content,
             )
         else:
-            prompt += assistant_msg_template.format(
+            prompt += _format_prompt(
+                assistant_msg_template.replace(eos_token, "{eos}"),
+                eos=_special(eos_token),
                 reasoning=thinking_part,
                 content=summary_content,
                 tool_calls=tc_content,
@@ -493,29 +585,29 @@ def render_message(
 
         if task != "action":
             # Non-action tasks: append task sp token directly after the message
-            prompt += task_sp_token
+            prompt += _special(task_sp_token)
         else:
             # Action task: append Assistant + thinking token + action sp token
-            prompt += ASSISTANT_SP_TOKEN
-            prompt += (
+            prompt += _special(ASSISTANT_SP_TOKEN)
+            prompt += _special(
                 thinking_end_token
                 if thinking_mode != "thinking"
                 else thinking_start_token
             )
-            prompt += task_sp_token
+            prompt += _special(task_sp_token)
 
     elif messages[index].get("role") in ["user", "developer"] or (
         messages[index].get("role") == "system" and index > 0
     ):
         # Normal generation: append Assistant + thinking token
         # (mid-conversation system messages also trigger the assistant header)
-        prompt += ASSISTANT_SP_TOKEN
+        prompt += _special(ASSISTANT_SP_TOKEN)
         if not drop_thinking and thinking_mode == "thinking":
-            prompt += thinking_start_token
+            prompt += _special(thinking_start_token)
         elif drop_thinking and thinking_mode == "thinking" and index >= last_user_idx:
-            prompt += thinking_start_token
+            prompt += _special(thinking_start_token)
         else:
-            prompt += thinking_end_token
+            prompt += _special(thinking_end_token)
 
     return prompt
 
@@ -562,7 +654,7 @@ def encode_messages(
 
     full_messages = context + messages
 
-    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
+    prompt = _special(bos_token if add_default_bos_token and len(context) == 0 else "")  # dsv41 A5
 
     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
     effective_drop_thinking = drop_thinking

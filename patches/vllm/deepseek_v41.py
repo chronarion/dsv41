@@ -4,21 +4,66 @@
 import array
 import collections
 import copy
+import hashlib
+import json
+import os
 import re
 import threading
 from typing import Any
 
 from transformers import BatchEncoding, TokenizersBackend
 
+from vllm.logger import init_logger
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 from .deepseek_v41_encoding import (
     IMAGE_PLACEHOLDER,
     REASONING_EFFORT_MAPPINGS,
+    _join_prompts,
+    _Prompt,
+    _special,
     encode_messages,
 )
 from .hf import HfTokenizer, get_cached_tokenizer
 from .protocol import TokenizerLike
+
+logger = init_logger(__name__)
+
+
+# dsv41 A6: which checkpoint release's tokenizing the chat path follows. The launchers (dsv41.sh, Derpseek's
+# derpseek.sh; checkpoint.sh) pass DSV41_CHECKPOINT; without it the same checks run here on the model directory:
+# the 1214 encoder defines tokenize_prompt; else each release's own weight index (git blob id); else the index's
+# layout (1214 spreads the vision blocks over the layer shards); else 1214.
+_INDEX_BLOBS = {
+    "7c538bca9818b46aadcfd97986417d1848ac1d7f": "1214",
+    "54c85064dd92c8550471302e9ae59bedbbf96ca4": "1017",
+}
+
+
+def _checkpoint_release(model_dir: str | None) -> tuple[str, str]:
+    value = os.environ.get("DSV41_CHECKPOINT", "")
+    if value in ("1214", "1017"):
+        return value, f"DSV41_CHECKPOINT={value}"
+    if model_dir and os.path.isdir(model_dir):
+        encoder = os.path.join(model_dir, "encoding", "encoding.py")
+        if os.path.isfile(encoder):
+            with open(encoder, encoding="utf-8", errors="replace") as f:
+                if any(line.startswith("def tokenize_prompt") for line in f):
+                    return "1214", "encoding/encoding.py defines tokenize_prompt"
+            return "1017", "encoding/encoding.py does not define tokenize_prompt"
+        index = os.path.join(model_dir, "model.safetensors.index.json")
+        if os.path.isfile(index):
+            with open(index, "rb") as f:
+                data = f.read()
+            release = _INDEX_BLOBS.get(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+            if release:
+                return release, f"the {release} weight index"
+            shard = json.loads(data).get("weight_map", {}).get("vision.blocks.0.attn.wqkv.weight", "")
+            if shard.startswith("model-00003-"):
+                return "1214", "the weight index's layout"
+            if shard.startswith("model-00001-"):
+                return "1017", "the weight index's layout"
+    return "1214", "could not tell which release the checkpoint is; using 1214's (set DSV41_CHECKPOINT=1017 for 1017)"
 
 
 def _reject_image_placeholder(text: Any) -> None:
@@ -52,13 +97,13 @@ def _normalize_messages(
                     _reject_image_placeholder(block.get("text"))
                     parts.append(block.get("text", ""))
                 elif part_type in ("image_url", "input_image", "image_pil"):
-                    parts.append(IMAGE_PLACEHOLDER)
+                    parts.append(_special(IMAGE_PLACEHOLDER))  # dsv41 A5: a template marker, not text
                 else:
                     raise ValueError(
                         "DeepSeek V4.1 supports text and image content only; "
                         f"got {part_type!r}"
                     )
-            message["content"] = "\n\n".join(parts)
+            message["content"] = _join_prompts(parts, "\n\n")
     return result
 
 
@@ -74,12 +119,23 @@ _CHUNK_CHARS = 32_000
 
 
 class _SegmentEncoder:
-    def __init__(self, tokenizer, added_vocab: dict[str, int], max_cached_tokens: int = 8_000_000) -> None:
+    def __init__(
+        self, tokenizer, added_vocab: dict[str, int], max_cached_tokens: int = 8_000_000, literal: bool = False
+    ) -> None:
         # its own Rust tokenizer: HF's __call__ leaves truncation / padding set on the shared backend
         # (enable_truncation(max_length) persists between calls), which would truncate these encodes silently
         from tokenizers import Tokenizer
 
-        self._backend = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
+        data = tokenizer.backend_tokenizer.to_str()
+        if literal:
+            # dsv41 A6: the 1214 encoder's literal tokenizer: the same tokenizer without its added tokens, so a
+            # special-token spelling between template markers is encoded as ordinary text
+            spec = json.loads(data)
+            spec["added_tokens"] = []
+            spec["padding"] = None
+            spec["truncation"] = None
+            data = json.dumps(spec, ensure_ascii=False)
+        self._backend = Tokenizer.from_str(data)
         self._backend.no_truncation()
         self._backend.no_padding()
         self._added = dict(added_vocab)
@@ -96,6 +152,23 @@ class _SegmentEncoder:
                 ids.append(self._added[part])
             elif part:
                 ids.extend(self._segment(part))
+        return ids
+
+    def encode_spans(self, prompt: _Prompt) -> list[int]:
+        """dsv41 A6 (literal encoders only): the 1214 encoder's tokenize_prompt. The prompt's spans (the template
+        markers) keep their ids; the text between them is encoded without added tokens."""
+        ids: list[int] = []
+        cursor = 0
+        for start, end in prompt.special_spans:
+            if start > cursor:
+                ids.extend(self._segment(prompt[cursor:start]))
+            token = prompt[start:end]
+            if token not in self._added:
+                raise ValueError(f"Tokenizer does not define control token {token!r}")
+            ids.append(self._added[token])
+            cursor = end
+        if cursor < len(prompt):
+            ids.extend(self._segment(prompt[cursor:]))
         return ids
 
     def _chunks(self, text: str) -> list[str]:
@@ -140,6 +213,17 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     wrapped = copy.copy(tokenizer)
     added_vocab = tokenizer.get_added_vocab()
     segments = _SegmentEncoder(tokenizer, added_vocab)  # dsv41 A3
+    # dsv41 A6: with the 1214 checkpoint, chat prompts are tokenized as its encoder's tokenize_prompt does: the template
+    # markers keep their ids and special-token spellings inside message text and tool results are plain text. With
+    # 1017, a chat prompt is one encode of the rendered string, as before (the 1017 reference encoder's way).
+    release, rule = _checkpoint_release(getattr(tokenizer, "name_or_path", None))
+    spans = _SegmentEncoder(tokenizer, added_vocab, literal=True) if release == "1214" else None
+    logger.info("DeepSeek-V4.1 chat tokenizing: the %s release's (%s)", release, rule)
+
+    def encode_chat(prompt: str) -> list[int]:
+        if spans is not None and isinstance(prompt, _Prompt):
+            return spans.encode_spans(prompt)
+        return segments.encode(prompt)
 
     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
         def apply_chat_template(
@@ -188,6 +272,12 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                     for key in ("truncation", "max_length")
                     if key in kwargs
                 }
+                if spans is not None:  # dsv41 A6: 1214 (right-side truncation, as the tokenizer's own default)
+                    ids = spans.encode_spans(prompt)
+                    if tokenizer_kwargs.get("truncation"):
+                        limit = tokenizer_kwargs.get("max_length") or self.model_max_length
+                        ids = ids[:limit]
+                    return ids
                 if tokenizer_kwargs:
                     return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
                 return segments.encode(prompt)  # dsv41 A3: same ids as self.encode(prompt, add_special_tokens=False)
@@ -196,9 +286,11 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         def __call__(self, text=None, *args, **kwargs):
             # dsv41 A3: the renderer tokenizes the rendered chat prompt here (tokenizer(prompt, truncation=...,
             # max_length=..., add_special_tokens=False)); the segment encoder returns the same input_ids
+            # (dsv41 A6: a rendered chat prompt with the 1214 checkpoint as its encoder's tokenize_prompt does; other
+            # text, such as a completion prompt, as one encode)
             if (isinstance(text, str) and not args and kwargs.get("add_special_tokens") is False
                     and set(kwargs) <= {"add_special_tokens", "truncation", "max_length"}):
-                ids = segments.encode(text)
+                ids = encode_chat(text)
                 limit = kwargs.get("max_length")
                 if not (kwargs.get("truncation") and limit is not None and len(ids) > limit):
                     return BatchEncoding({"input_ids": ids, "attention_mask": [1] * len(ids)})

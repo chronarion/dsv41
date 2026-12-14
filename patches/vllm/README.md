@@ -46,6 +46,23 @@ made the call (it rendered `<｜Assistant｜></think>` instead of `<｜Assistant
 `<｜deepseek_image｜>` in message text is rejected (HTTP 400) instead of rendered as an image placeholder with no
 image. The checkpoint's reference encoder (`encoding/encoding.py`) applies the same rule.
 
+1.12, the 1214 checkpoint's tokenizing (hunks marked `dsv41 A5` and `dsv41 A6`). DeepSeek-V4.1-Flash-1214's reference
+encoder renders the same prompt text as 1017's but keeps the boundaries of its template markers (a `str` subclass with
+spans) and tokenizes with them (`tokenize_prompt`): the markers keep their ids, and text between them is encoded with
+the tokenizer's added tokens switched off, so a special-token spelling inside a message or a tool result is ordinary
+text. `deepseek_v41_encoding.py` (A5) carries that span tracking from the 1214 checkpoint's `encoding/encoding.py`
+(DeepSeek, MIT; its licence is `LICENSE.deepseek`) into vLLM's encoder copy, marker for marker; the rendered text is
+unchanged. `deepseek_v41.py` (A6)
+encodes a rendered chat prompt by its spans when the checkpoint is 1214 (the launchers pass `DSV41_CHECKPOINT`; without
+it the same checks as `checkpoint.sh` run on the model directory), and exactly as before with 1017. Plain-text prompts
+(the completions API) keep the one-encode way, as the 1214 reference does for raw strings. Checked on CPU: 400 generated
+conversations (special-token spellings in user text, tool results, tool arguments, reasoning, system prompts and tool
+schemas; images; parallel tool calls) give 1214's reference token ids exactly in 1214 mode, and 1.11's texts and ids
+exactly in 1017 mode; the 1214 encoder's own tests pass.
+
+`dsv41.sh` (1.12) also passes `VLLM_DSV41_STRUCTURAL_DSML` from the environment to the server; before, setting it had no
+effect.
+
 `parser_deepseek_v41.py` (mounted over `vllm/parser/deepseek_v41.py`), issue #12: J-M-Recipes' structural-closers
 overlay of the DeepSeek-V4.1 tool parser (Apache-2.0, vLLM's SPDX header; `J-M-Recipes/recipes` at `08650ec`, file
 `recipes/dgx-spark-4x/deepseek-v4.1-flash-vllm-tp4-sparknet/overlays/dsml-structural/vllm/parser/deepseek_v41.py`,

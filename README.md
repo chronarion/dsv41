@@ -1,17 +1,18 @@
-# dsv41: DeepSeek-V4.1-Flash-1017 on a DGX Station GB300
+# dsv41: DeepSeek-V4.1-Flash on a DGX Station GB300
 
-A server for DeepSeek-V4.1-Flash-1017 that speaks the OpenAI API and runs on one DGX Station GB300. Most of the model
-lives in the GB300's 252 GB of memory; the experts that do not fit run on the station's second GPU, the RTX PRO 6000.
-Thinking, tool calls and contexts up to 1M tokens work. It is built on top of
+A server for DeepSeek-V4.1-Flash that speaks the OpenAI API and runs on one DGX Station GB300. It serves the 1214
+release of the model; the earlier 1017 release works too. Most of the model lives in the GB300's 252 GB of memory; the
+experts that do not fit run on the station's second GPU, the RTX PRO 6000. Thinking, tool calls and contexts up to 1M
+tokens work. It is built on top of
 [original-el8's work](https://github.com/original-el8/dgx-station-gb300-research/tree/main/deepseek-v4.1-flash), with
 vLLM 0.32 and the ds41 kernels.
 
-On Local Inference Lab's standard benchmark it generates about 375 tokens per second for one request, about 1,340 in
-total for 8 requests and about 1,900 for 16, and reads prompts at 75,000-76,000 tokens per second.
+On Local Inference Lab's standard benchmark (1214 release) it generates about 370 tokens per second for one request,
+about 1,350 in total for 8 requests and about 1,900 for 16, and reads prompts at 73,000-74,000 tokens per second.
 
 The default profile gives the same output as DeepSeek's own inference code: the remaining difference is as small as the
 difference between two runs of DeepSeek's code. A second profile, `fast`, trades a small, measured difference for
-4-17% more speed.
+3-15% more speed.
 
 ## Requirements
 
@@ -19,14 +20,14 @@ difference between two runs of DeepSeek's code. A second profile, `fast`, trades
   GPUs by name; set `GB` and `RTX` to their CDI UUIDs to choose them yourself
   (`docker info | grep -A6 'Discovered Devices'` lists them).
 - The images `vllm/vllm-openai:v0.32.0-aarch64` (server) and `vllm/vllm-openai:v0.31.0` (the RTX side).
-- The model `deepseek-ai/DeepSeek-V4.1-Flash-1017` as a directory of real files, given as `MODEL`.
+- The model `deepseek-ai/DeepSeek-V4.1-Flash-1214` (or `-1017`) as a directory of real files, given as `MODEL`.
 - About 46 GB of free CPU memory, for copies of the experts that prompt reading moves onto the GB300
   (`DSV41_WARM_ADAPT=0` turns this off).
 
 ## Run
 
     ./build.sh                                                   # once, a few minutes
-    MODEL=/path/to/DeepSeek-V4.1-Flash-1017 ./dsv41.sh up        # default profile, port 8106
+    MODEL=/path/to/DeepSeek-V4.1-Flash-1214 ./dsv41.sh up        # default profile, port 8106
     curl http://127.0.0.1:8106/v1/chat/completions -H 'Content-Type: application/json' \
       -d '{"model": "dsv41", "messages": [{"role": "user", "content": "Hello"}]}'
     ./dsv41.sh down
@@ -39,10 +40,53 @@ min_tokens, n, logprobs, penalties, logit_bias, JSON schemas, streaming and thin
 minimal, low, medium, high, xhigh or max (or 1-100). (Stock vLLM 0.32 refuses min_p and logit_bias together with
 speculative decoding; see `patches/vllm/README.md`.)
 
+## The 1214 and 1017 releases
+
+The two releases have the same architecture and file format, so dsv41 serves either. `dsv41.sh` tells them apart from
+the checkpoint's own files and logs which one it found and why; `CHECKPOINT=1214` or `CHECKPOINT=1017` sets it by hand.
+Two things follow the release:
+
+- **Sampling defaults.** With 1214, a request that sets no temperature or top_p gets the 1214 model card's: temperature
+  1.0 and top_p 1.0. With 1017 they stay as before (temperature 1.0, top_p 0.95).
+- **How a chat is turned into tokens.** The 1214 release changed this in DeepSeek's own reference code: text inside a
+  message or a tool result that happens to spell one of the model's special tokens, such as `<think>`, now stays plain
+  text instead of becoming that token. With 1214, dsv41 does the same (the same token ids as DeepSeek's code); with
+  1017 it keeps 1017's way, as before.
+
+1.12's checks ran on 1214; 1017 runs as in 1.11 (its tokenizing is identical, tested on CPU).
+
+<details><summary>How the release is detected</summary>
+
+In order: the checkpoint's `encoding/encoding.py` (the 1214 encoder defines `tokenize_prompt`, the 1017 one does not);
+the weight index file (each release ships its own); the index's layout (1214 spreads the vision tower over the layer
+files). If none of these can be read, dsv41 assumes 1214 and says so in its log. The served model list also carries
+the name `deepseek-v4.1-flash-1214` (or `-1017`), so a client can see which one is running.
+
+</details>
+
 ## Speed
 
 Local Inference Lab's [standard benchmark](https://github.com/local-inference-lab/llm-inference-bench) (`lil-bench`,
-standard/1), version 1.10, generated tokens per second (8 and 16 requests: all requests together):
+standard/1), 1.12 on the 1214 release, generated tokens per second (8 and 16 requests: all requests together):
+
+| context | default: 1 request | 8 requests | 16 requests | `fast`: 1 request | 8 requests | 16 requests |
+|---|---:|---:|---:|---:|---:|---:|
+| empty | 368 | 1,381 | 1,954 | 401 | 1,548 | 2,241 |
+| 64K tokens | 376 | 1,329 | 1,863 | 389 | 1,484 | 2,056 |
+| 128K tokens | 366 | 1,330 | 1,909 | 398 | 1,501 | 2,079 |
+
+Prompt reading (default): 73,100 tokens per second for a 32K-token prompt (first token after 0.44 s), 74,200 for 128K
+(1.73 s). `fast` reads prompts the same way (74,500 and 75,800 in its own run).
+
+<details><summary>How it was measured, the 1017 release, and other request shapes</summary>
+
+Run inside the server container with `python3 -m lil_bench --no-upload --no-p2pmark --url http://127.0.0.1:8106`
+(llm-inference-bench 1.7.1; p2pmark skipped because one GPU serves the API), on 2026-12-14, with
+DeepSeek-V4.1-Flash-1214 at its model card's sampling defaults (temperature 1.0, top_p 1.0). The GPU runs at its power
+limit while reading prompts: with the RTX installed the GB300 module reads a 1,250 W limit (NVIDIA's fixed allocation
+for a 76-300 W add-in card).
+
+On the 1017 release (1.10 on 2026-11-12, top_p 0.95; the `fast` columns on 1.9):
 
 | context | default: 1 request | 8 requests | 16 requests | `fast`: 1 request | 8 requests | 16 requests |
 |---|---:|---:|---:|---:|---:|---:|
@@ -50,17 +94,10 @@ standard/1), version 1.10, generated tokens per second (8 and 16 requests: all r
 | 64K tokens | 374 | 1,330 | 1,843 | 388 | 1,480 | 2,085 |
 | 128K tokens | 364 | 1,339 | 1,867 | 382 | 1,434 | 2,054 |
 
-Prompt reading: 75,000 tokens per second for a 32K-token prompt (first token after 0.43 s), 76,500 for 128K (1.68 s).
-The `fast` columns were measured on 1.9, before prompt reading got faster.
+Prompt reading on 1017: 75,000 tokens per second for a 32K-token prompt (first token after 0.43 s), 76,500 for 128K
+(1.68 s).
 
-<details><summary>How it was measured, and other request shapes</summary>
-
-Run inside the server container with `python3 -m lil_bench --no-upload --no-p2pmark --url http://127.0.0.1:8106`
-(llm-inference-bench 1.7.1; p2pmark skipped because one GPU serves the API), on 2026-11-12. The GPU runs at its power
-limit while reading prompts: with the RTX installed the GB300 module reads a 1,250 W limit (NVIDIA's fixed allocation
-for a 76-300 W add-in card).
-
-Other shapes, 2026-11-06 (an earlier version; prompt reading has become faster since). Per request unless marked
+Other shapes on 1017, 2026-11-06 (an earlier version; prompt reading has become faster since). Per request unless marked
 "total". "fixed" and "coding" are greedy 2,048-token answers to 2.6K / 4.4K-token prompts (median of 3), "T=1 GSM8K" is
 sampled reasoning, "prose" ten prose prompts. Single runs at 1 request vary by about 5%. ds41 is the dgx-station-recipes
 DeepSeek-V4.1-Flash stack (vLLM 0.31) on the same machine.
@@ -87,13 +124,32 @@ itself by about 0.020 between two batch sizes on the 1214 release (0.028 on 1017
 
 | | default | `fast` |
 |---|---|---|
-| KLD against DeepSeek's code | 0.021 (noise level) | 0.034 (0.039 at 16 requests) |
+| KLD against DeepSeek's code (1214), 1 request | 0.019 (noise level) | 0.037 |
+| KLD against DeepSeek's code (1214), 16 requests at once | 0.020 (noise level) | 0.027 |
 | what it changes | nothing | skips some low-weight expert picks while checking drafts, and checks with an 8-bit copy of the output layer |
-| speed over default | | +4 to +13% at 1 request, +13% at 8, +10 to +17% at 16 |
+| speed over default (1214) | | +3 to +9% at 1 request, +12 to +13% at 8, +9 to +15% at 16 |
 
-<details><summary>Every lossy option that was measured</summary>
+At 16 requests the 1017 release, measured the same way, gave 0.029 and 0.039. At 1 request 1.11 published 0.021 and
+0.034 for 1017, from a measurement that checked 6 tokens per step instead of 4 and used half as much text, so those two
+are not compared with 1.12's.
 
-Step time at 1 request, and KLD added on top of the default.
+<details><summary>How KLD was measured, and every lossy option that was measured</summary>
+
+DeepSeek's own inference code from the checkpoint gives the reference on 16 windows of 2,048 tokens (chat, code, math,
+Wikipedia, Chinese). The server's decode path then reads the same tokens: the drafter's guesses are replaced by the true
+next tokens, 3 per step, so every step checks 4 tokens, and the KLD of its next-token probabilities against the
+reference is averaged over all checked tokens:
+
+- 1 request: 8,160 tokens, through the decode step captured as one graph, routed the way the server routes its decode
+  steps (`fast`'s skipped picks included);
+- 16 requests at once: 8,128 tokens, the same kernels launched one by one, with the same routing.
+
+At 1 request the server itself checks a varying number of drafts per step; the measurement fixes it at 3 so that runs
+can be compared. The noise level is DeepSeek's code against itself at two batch sizes (0.020 micro mean on 1214).
+Measured 2026-12-14, 1.12, DeepSeek-V4.1-Flash-1214. 1.11's figures for 1017: 16 requests measured the same way (0.029 /
+0.039); 1 request with 5 drafts per step on 4,080 tokens (0.021 / 0.034).
+
+Step time at 1 request, and KLD added on top of the default, measured on the 1017 release (1.0-1.5, 5 drafts per step):
 
 | option | step time | KLD added | in a profile |
 |---|---|---|---|
@@ -108,11 +164,15 @@ Step time at 1 request, and KLD added on top of the default.
 
 ## Tested with
 
-Every release runs the same checks: a set of questions with known answers, tool calls with thinking on and off, the same
+Every release runs these checks: a set of questions with known answers, tool calls with thinking on and off, the same
 prompts answered alone and among other requests, every request option, 16 long prompts at once, Local Inference Lab's
-scheduler tests (bursts, agents, overload), 12 simulated coding agents for 8 minutes, and the standard benchmark. The
-1.11 run (both profiles): all pass; the one request the agent test saw refused is the literal image token that 1.11
-rejects on purpose (issue #11). The 1.10 run: all pass, 1,255 agent turns with no error, hang or broken output.
+scheduler tests (bursts, agents, overload), 12 simulated coding agents for 8 minutes, and the standard benchmark. Since
+1.12 also the chat tokenizing against DeepSeek's own encoder from the checkpoint (`bench/tokenize_check.py`). The 1.12
+run, on the 1214 release: all pass on the default profile, with 1,162 agent turns and no error, hang or broken output.
+`fast` differs from the default only in its two lossy options (above), so it was started, answered the question set
+and ran the standard benchmark. The 1.11 run (both profiles, 1017): all pass; the one request the agent test saw
+refused is the literal image token that 1.11 rejects on purpose (issue #11). The 1.10 run: all pass, 1,255 agent turns
+with no error, hang or broken output.
 
 <details><summary>Details</summary>
 
@@ -120,8 +180,14 @@ rejects on purpose (issue #11). The 1.10 run: all pass, 1,255 agent turns with n
   results, conversations past 200K tokens that are re-read from the cache every turn, mixed sampling settings and
   `reasoning_effort` values, JSON-schema turns, and streams the client abandons midway. `bench/burst_check.py` sends 16
   different 30K-token prompts at once.
-- Release check of both profiles on 2026-11-06: finding a hidden fact at 129K / 511K / 975K tokens, 6 of 6; GSM8K, 200
-  questions at 4 requests: default 194 right greedy / 195 sampled, `fast` 194 / 193, stock vLLM 0.32 195 / 196.
+- 1.12 on 1214, 2026-12-14, default: questions 6 of 6; tool calls 2 of 2; the same prompts alone and among others
+  96/96 and 192/192, and 24/24 right after a 975K-token prompt; request options 25/25; chat tokenizing equal to
+  DeepSeek's encoder on 300 of 300 generated conversations; 16 long prompts at once, 16 correct; scheduler tests pass
+  (burst, agents, overload); 12 agents for 8 minutes, 1,162 turns, no problem; GSM8K, 200 questions at 4 requests:
+  193 right sampled (temperature 1) / 195 greedy; finding a hidden fact at 129K / 511K / 975K tokens, 6 of 6. `fast`:
+  started, questions 6 of 6, standard benchmark above.
+- Release check of both profiles on 2026-11-06 (1017): finding a hidden fact at 129K / 511K / 975K tokens, 6 of 6;
+  GSM8K, 200 questions at 4 requests: default 194 right greedy / 195 sampled, `fast` 194 / 193, stock vLLM 0.32 195 / 196.
 - Local Inference Lab's scheduler tests (`--scheduler all`) pass: burst (64 prompts of 30K tokens at once), agents (8
   agents in 40-100K-token conversations for 10 minutes), arrivals, short-under-long, overload (twice the server's
   capacity, up to 992 requests waiting: 2,056 of 2,056 completed), abort-storm and soak-mix. Overload opens about 1,000
@@ -136,13 +202,14 @@ Set them in the environment when starting, for example `KV_OFFLOAD_GB=32 MODEL=.
 
 | setting | what it does |
 |---|---|
+| `CHECKPOINT=1214` or `1017` | which release `MODEL` holds, when you want to say it yourself instead of letting `dsv41.sh` tell (see above) |
 | `KV_OFFLOAD_GB=32` | also keeps cached prompts in CPU memory (32 GB holds about 14M tokens), so a long conversation pushed out of GPU memory comes back without being read again: a 40K-token prompt answered in 0.05 s instead of 0.6 s. Speed is otherwise unchanged. |
 | `EXTRA_CAPTURE_SIZES=320` or `384` | speeds up short agent turns on long conversations (see below), at 7% or 12% less room for cached context |
 | `DSV41_WARM_ADAPT=0` | keeps a fixed set of experts on the GB300 for prompt reading: no 46 GB of CPU memory, and repeatable output (see Reproducibility), but prompt reading about 13% slower |
 | `GPU_MEM_UTIL` | the share of GPU memory vLLM may use (default 0.95) |
 | `DSV41_WARM=0` | skips the 15-second warm-up after start |
 | `DSV41_WS_OUTPUT_CHECK=log` | when a prebuilt step's tokens fail the check (issue #10), report and continue instead of stopping the server (`0` turns the check off) |
-| `VLLM_DSV41_STRUCTURAL_DSML=0` | goes back to vLLM's stock tool-call parser (issue #12) |
+| `VLLM_DSV41_STRUCTURAL_DSML=0` | goes back to vLLM's stock tool-call parser (issue #12; before 1.12 the launcher did not pass this setting on) |
 
 <details><summary>Short agent turns and EXTRA_CAPTURE_SIZES</summary>
 
@@ -215,6 +282,9 @@ repeatable again.
   does (send images as image content parts; escape the token in file contents an agent passes back). Issue #12: a tool argument that contains DSML's own closing tags,
   such as a file about DSML, is no longer cut short. Issue #13: the server refuses to start with build output older
   than the checkout, instead of running with features silently off.
+- 1.12 serves the 1214 release of the model (the 1017 release still works; see "The 1214 and 1017 releases"): its model
+  card's sampling defaults, and its way of turning a chat into tokens. The tool-call parser's off switch
+  (`VLLM_DSV41_STRUCTURAL_DSML=0`) now reaches the server, and the server's containers no longer write core dumps.
 
 </details>
 
@@ -243,8 +313,9 @@ repeatable again.
 | `kernels/vendor/b12x` | b12x (Apache-2.0), used by the RTX sidecar |
 | `build.sh` | builds the kernels inside the vLLM 0.32 image and assembles `runtime/` |
 | `dsv41.sh` | launcher: the RTX sidecar, then the server; `profiles/*.env` select the options |
+| `checkpoint.sh` | tells the 1214 and 1017 releases apart (also used by Derpseek's launcher) and holds each release's sampling defaults |
 | `harness/` | the captured-step harness and the decode-path KLD tool used for every measurement |
-| `bench/` | correctness checks: request order (`order_check.py`), the request options (`api_check.py`), the chat tokenizer patch (`tokenizer_check.py`), top-p inside batch-2 graphs (`topp_check.py`), several long prompts at once (`burst_check.py`), simulated coding agents (`agent_stress.py`); the boot warm-up (`warm.py`) |
+| `bench/` | correctness checks: request order (`order_check.py`), the request options (`api_check.py`), the chat tokenizer patch (`tokenizer_check.py`), the chat tokenizing against the checkpoint's own reference encoder (`tokenize_check.py`), top-p inside batch-2 graphs (`topp_check.py`), several long prompts at once (`burst_check.py`), simulated coding agents (`agent_stress.py`); the boot warm-up (`warm.py`) |
 
 </details>
 
@@ -252,8 +323,11 @@ repeatable again.
 
 This engine is built on top of original-el8's DeepSeek-V4.1-Flash work for the DGX Station GB300
 ([original-el8/dgx-station-gb300-research](https://github.com/original-el8/dgx-station-gb300-research/tree/main/deepseek-v4.1-flash)).
-The kernels and most vLLM components come from ds41 (`kernels/vendor/ds41`, MIT; see its `LICENSE`, `NOTICE` and
-`THIRD_PARTY.md`). This engine is built on vLLM (Apache-2.0) and uses b12x (Apache-2.0) in the sidecar.
+The kernels and most vLLM components come from ds41, garnermccloud's DeepSeek-V4.1-Flash recipe in
+[dgx-station-recipes](https://github.com/garnermccloud/dgx-station-recipes) (`kernels/vendor/ds41`, MIT; see its
+`LICENSE`, `NOTICE` and `THIRD_PARTY.md`). This engine is built on vLLM (Apache-2.0) and uses b12x (Apache-2.0) in the
+sidecar. The 1214 tokenizing (1.12) carries the span tracking of DeepSeek's own encoder from the 1214 checkpoint
+(`encoding/encoding.py`, MIT) into vLLM's copy of the encoder.
 
 The fixes for crashes under concurrent and agent traffic follow shieldstar's issue reports (#1-#5), including their
 root-cause analysis, proposed patches and the warm-up script; the shared graph pool (#7) and graph replay under KV

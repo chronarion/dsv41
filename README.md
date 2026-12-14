@@ -35,6 +35,10 @@ difference between two runs of DeepSeek's code. A second profile, `fast`, trades
 `./dsv41.sh up fast` starts the `fast` profile. The first start compiles kernels and takes longer; later starts take
 about 8 minutes. After `git pull`, run `./build.sh` again before starting.
 
+The server answers to the model names `deepseek-v4.1-flash` (the default, which it reports back), `deepseek`,
+`DeepSeek-V4.1-Flash`, `dsv41` and `deepseek-v4.1-flash-1214` (`-1017` with the older release). A client can use any
+of them; the last one says which release is loaded.
+
 All the usual request options work, also mixed in one batch: temperature, top_p, top_k, min_p, seed, stop, max_tokens,
 min_tokens, n, logprobs, penalties, logit_bias, JSON schemas, streaming and thinking. `reasoning_effort` takes none,
 minimal, low, medium, high, xhigh or max (or 1-100). (Stock vLLM 0.32 refuses min_p and logit_bias together with
@@ -61,6 +65,51 @@ In order: the checkpoint's `encoding/encoding.py` (the 1214 encoder defines `tok
 the weight index file (each release ships its own); the index's layout (1214 spreads the vision tower over the layer
 files). If none of these can be read, dsv41 assumes 1214 and says so in its log. The served model list also carries
 the name `deepseek-v4.1-flash-1214` (or `-1017`), so a client can see which one is running.
+
+</details>
+
+## Upgrading from 1017
+
+Moving an install from the 1017 release to 1.12 on 1214 takes three steps:
+
+1. **Get the 1214 weights.** They are as large as 1017's, about 510 GB, so keep room for both during the switch, or
+   delete 1017 first if you will not go back. dsv41 needs them as a directory of real files (the Hugging Face cache's
+   links do not resolve inside the containers): download with `--local-dir`, or make hard links from the cache, which
+   take no extra space.
+2. **Update dsv41 to 1.12** (`git pull`) and run `./build.sh` again: the server refuses to start with build output
+   older than the checkout.
+3. **Start it with `MODEL` set to the 1214 directory.** The release is detected from the checkpoint's files;
+   `CHECKPOINT=1214` or `CHECKPOINT=1017` sets it by hand.
+
+What clients notice:
+
+- A request that sets no temperature or top_p now gets 1.0 for both, the 1214 model card's (top_p was 0.95).
+- Text in a message or tool result that spells one of the model's special tokens, such as `<think>`, stays plain
+  text, as in DeepSeek's own 1214 code.
+- The model list adds `deepseek-v4.1-flash-1214`; the other names still work.
+
+Nothing else needs rebuilding or clearing: the expert maps are the same for both releases, and cached prompts start
+empty after any restart. To go back, start with `MODEL` set to the 1017 directory again: dsv41 1.12 runs it as 1.11
+did.
+
+<details><summary>Commands</summary>
+
+```
+# 1. the 1214 weights as a directory of real files (about 510 GB)
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /path/to/DeepSeek-V4.1-Flash-1214
+#    or, if they are already in the Hugging Face cache: hard links (same filesystem, no extra space)
+cp -rlL "$(hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --quiet)" /path/to/DeepSeek-V4.1-Flash-1214
+
+# 2. the code, in the dsv41 checkout
+git pull && ./build.sh
+
+# 3. start; it prints "checkpoint: DeepSeek-V4.1-Flash-1214 (...)", and the model list names the release
+MODEL=/path/to/DeepSeek-V4.1-Flash-1214 ./dsv41.sh up
+curl -s http://127.0.0.1:8106/v1/models
+
+# going back
+MODEL=/path/to/DeepSeek-V4.1-Flash-1017 ./dsv41.sh up
+```
 
 </details>
 

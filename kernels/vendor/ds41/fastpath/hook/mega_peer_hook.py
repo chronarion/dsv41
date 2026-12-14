@@ -292,7 +292,7 @@ def _forward(self, hidden_states, topk_weights, topk_ids, *, activation_clamp, f
     cold_ids = torch.where(valid & (rm < 0), -rm - 1, -1).to(torch.int32)
     if ad is not None:
         ad.after(topk_ids, valid)
-    if _COLD_DUMP:   # dsv41 measurement (Fable r13 M3): every prefill call's cold picks under the decode row map
+    if _COLD_DUMP:   # dsv41 measurement (design review 13 M3): every prefill call's cold picks under the decode row map
         _cold_dump(st, topk_ids, valid)
     xq, xs = _quant(hidden_states)
     has, pos, rows = peer2.send(xq, xs, cold_ids, topk_weights, st.idx)

@@ -1,4 +1,4 @@
-"""dsv41 (Fable round 13, rank 1): warm slots that follow the text at prefill.
+"""dsv41 (design review 13, rank 1): warm slots that follow the text at prefill.
 
 The full-row prefill layers (0-19) keep 48 cold experts as a second copy in MegaMoE rows n_hot.. ("warm"), so prefill
 computes them on the GB300 instead of sending their rows to the RTX. A fixed warm set only helps text like the corpus

@@ -1,4 +1,4 @@
-"""M5 (Fable round 10, 5.2): shadow acceptance log for draft-side shaping. For every verified draft position of a
+"""M5 (design review 10, 5.2): shadow acceptance log for draft-side shaping. For every verified draft position of a
 sampled (T > 0) request, the exact token-level acceptance probability sum_x min(p(x), q(x)) of the processed target
 row p (after temperature and top-p) against the draft distribution q as drafted today, and against shaped drafts:
 q truncated to the request's top-p nucleus (D7), q at another draft temperature, and both. No sampling noise, so a

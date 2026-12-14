@@ -83,7 +83,7 @@ same, but halves the room for cached context, so it is not the default.
 
 How close each profile is to DeepSeek's own code is measured as KLD: the difference between the probabilities the two
 assign to the next token, averaged over many tokens of real output (0 means identical). DeepSeek's code differs from
-itself by about 0.028 between two batch sizes, so anything near that is noise.
+itself by about 0.020 between two batch sizes on the 1214 release (0.028 on 1017), so anything near that is noise.
 
 | | default | `fast` |
 |---|---|---|

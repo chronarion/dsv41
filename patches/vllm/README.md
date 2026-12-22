@@ -76,3 +76,16 @@ all 9 failing cases fixed in every mode, and byte-identical to the stock parser 
 Known limits (the overlay's own): a value holding `</parameter>` followed by whitespace and a new parameter head reads
 as two arguments, and a call cut by `max_tokens` still streams unterminated JSON. `VLLM_DSV41_STRUCTURAL_DSML=0`
 restores the stock parser.
+
+`serving.py` (`vllm/entrypoints/anthropic/serving.py`, the image's file (md5 7865d992...) plus the hunks marked
+`vLLM #63594`), issue #14: backport of vLLM #63594 ("Probe non-jinja renderers for inline system message support
+(Anthropic API)", merged 2026-10-29, after 0.32; vLLM issue #60537). On `/v1/messages`, vLLM 0.32 decides whether
+inline `role: system` messages must be merged into the leading system prompt by rendering a sample with the jinja chat
+template. A non-jinja renderer such as DeepSeek V4.1's encoder (`--tokenizer-mode deepseek_v41`) has no template unless
+`--chat-template` is given, so 0.32 always merged them. Claude Code sends such messages mid-conversation (per-turn
+reminders, hooks, subagents), so each new one changed the start of the prompt and the whole conversation missed the
+prefix cache. The backport renders a probe (`system, user, system, user`) through the renderer itself and keeps inline
+system messages in place when they render in order as distinct system turns, which V4.1's encoder does. The PR's
+tests: 2 of 7 pass on the image's file, 7 of 7 with this one. On a GB300 serving Claude Code agents (long sessions,
+prompts mostly 100K-500K tokens), the share of prompt tokens computed rather than read from the prefix cache fell from
+about 87% to about 1% (`vllm:prompt_tokens_by_source_total`); prefill and decode throughput are unchanged.
